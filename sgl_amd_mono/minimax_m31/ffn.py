@@ -218,9 +218,9 @@ class FfnBuild:
 
 
 def oproj_split(s: int, k: int = ATTN_K) -> tuple[int, int]:
-    """Waves and 64-wide K steps a wave of SGLang's o_proj GEMM on ``s`` rows
-    (``smallm_fp8_gemm`` at (N, K) = (HIDDEN, k)), so that the partial is its
-    own to the bit: (8, 4) and (4, 8) at TP4's K."""
+    """Waves and 64-wide K steps a wave of the launch's o_proj on ``s`` rows: (8, 4)
+    and (4, 8) at TP4's K, (8, 2) and (4, 4) at TP8's. A wave sums whole 128-wide
+    MFMA K blocks; ``oproj`` sums the waves in order."""
     waves = 8 if s <= 8 else 4
     return waves, k // (64 * waves)
 
@@ -401,9 +401,18 @@ def stage_push(c, task):
 def oproj(c, task):
     """The rank's o_proj partial of every row at the task's 48 columns -> LDS
     ``OP_PART`` (bf16 values as f32), as SGLang computes it from the attention
-    rows: AITER's per-token FP8 quant (scale amax / 448, its v_rcp_f32 inverse,
-    clamped, RNE) and ``smallm_fp8_gemm`` on the rowwise-FP8 weight, with its waves,
-    K steps, accumulator chains and wave order (``oproj_split``)."""
+    rows (``fp8_utils.apply_fp8_ptpc_linear``): AITER's per-token FP8 quant (scale
+    amax / 448, its v_rcp_f32 inverse, clamped, RNE), then ``gemm_a8w8_bpreshuffle``
+    on the rowwise-FP8 weight, the kernel AITER's tables pick for the shape (in
+    AITER): at TP4's K the tuned FlyDSL tile 16x32x1024
+    (aiter/configs/model_configs/a8w8_bpreshuffle_tuned_gemm_minimax_m3.csv:34,37),
+    which scales (acc * xs) * ws (aiter/ops/flydsl/kernels/preshuffle_gemm.py:821);
+    at TP8's no row matches, so CK's default instance
+    (aiter/ops/gemm_op_a8w8.py:1149,
+    csrc/ck_gemm_a8w8_bpreshuffle/gemm_a8w8_bpreshuffle.cu:52-58), which scales
+    (acc * ws) * xs (gemm_a8w8_bpreshuffle_common.cuh:86 with Ds = {w_scale,
+    x_scale} at :192-193). The launch scales as CK at TP8; at TP4 it keeps
+    acc * (xs * ws). Waves and K steps: ``oproj_split``."""
     s, tid, lane, wave, a = c["S"], c["tid"], c["lane"], c["wave"], c["args"]
     k = c["dims"].attn_k
     vw, steps = oproj_split(s, k)
@@ -520,10 +529,14 @@ def oproj(c, task):
             ws = fx.Float32(
                 bo.buffer_load(rsrc(a["wos"]), nb * 16 + n, vec_width=1, dtype=T.f32)
             )
-            sc = (amax * fx.Float32(INV_FP8_MAX)) * ws
-            fx.ptr_store(
-                bf16_round(v * sc), fpool + (OP_PART + m * 3 * TASK_TRIPLES + n)
-            )
+            if const_expr(k != ATTN_K):
+                # CK's default instance, which serves TP8's K: (acc * ws) * xs
+                xs = amax * fx.Float32(INV_FP8_MAX)
+                val = (v * ws) * xs
+            else:
+                sc = (amax * fx.Float32(INV_FP8_MAX)) * ws
+                val = v * sc
+            fx.ptr_store(bf16_round(val), fpool + (OP_PART + m * 3 * TASK_TRIPLES + n))
     gpu.barrier()
 
 

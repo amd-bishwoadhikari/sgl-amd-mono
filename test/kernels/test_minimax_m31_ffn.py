@@ -213,7 +213,7 @@ def _native_oproj(attn, w):
     return ((q.float() @ w.oproj.float().T) * xs * w.wos.T).bfloat16()
 
 
-def _rounding_misses(got, q, xs, w, rounds=64):
+def _rounding_misses(got, q, xs, w, rounds=256):
     """How many elements of bf16 ``got`` are NaN or further from the exact o_proj
     product of the quantized rows, (q @ w.T) * xs * ws in f64, than half their bf16 ulp
     plus ``rounds`` f32 roundings of a partial sum (2^-24 sum_k |q_k w_k| xs ws each):
@@ -362,9 +362,10 @@ def test_o_proj_is_sglangs_to_rounding(layout_weights, s):
     """The launch's o_proj partial against SGLang's (``apply_fp8_ptpc_linear`` on the
     rowwise-FP8 weight: AITER's per-token FP8 quant, then ``gemm_a8w8_bpreshuffle``,
     which runs the kernel AITER's tables pick for the shape). That kernel sums K and
-    applies the two scales in its own f32 order, not the launch's, so the two can round
-    to different bf16: each must be the exact product to within its bf16 rounding and
-    64 f32 roundings of a partial sum (``_rounding_misses``)."""
+    applies the two scales in its own f32 order, which need not be the launch's, so
+    the two can round to different bf16: each must be the exact product to within its
+    bf16 rounding and 256 f32 roundings of a partial sum (``_rounding_misses``; on
+    gfx950 the FP8 MFMA leaves AITER's GEMMs and the launch alike up to 52.3 off)."""
     import aiter
 
     w = layout_weights
@@ -373,6 +374,36 @@ def test_o_proj_is_sglangs_to_rounding(layout_weights, s):
     want = aiter.gemm_a8w8_bpreshuffle(q, w.wo, xs, w.wos, dtype=torch.bfloat16)
     misses = _rounding_misses(r.part, q, xs, w), _rounding_misses(want, q, xs, w)
     assert misses == (0, 0), (misses, int((r.part != want).sum()))
+
+
+@pytest.mark.parametrize("s", [1, 8, 16])
+def test_tp8_o_proj_is_cks_to_the_bit(layout_weights, s):
+    """At TP8's K no row of AITER's tables matches the o_proj GEMM, so
+    ``gemm_a8w8_bpreshuffle`` runs CK's default instance, which scales (acc * ws) * xs
+    as the launch does there (``ffn.oproj``): the partial is its bit for bit. Skipped
+    at TP4's K (a tuned FlyDSL tile serves it) and wherever a row of AITER's tables
+    matches the shape, as the GEMM is then not CK's default (SGLang's own tuned rows,
+    which serving adds, are not read here)."""
+    import aiter
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.ops.gemm_op_a8w8 import get_GEMM_config_with_quant_type
+
+    w = layout_weights
+    k = w.dims.attn_k
+    if k == ffn.ATTN_K:
+        pytest.skip("TP4's o_proj K: AITER's tuned FlyDSL tile serves it")
+    row = get_GEMM_config_with_quant_type(
+        s, H, k, aiter.dtypes.fp8, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
+    )
+    if row is not None:
+        pytest.skip(
+            f"AITER has a tuned row for (M, N, K) = ({s}, {H}, {k}): "
+            f"{row.get('libtype')} {row.get('kernelName')}, not CK's default"
+        )
+    r = _run(w, s)
+    q, xs = aiter.per_token_quant_hip(r.attn, quant_dtype=aiter.dtypes.fp8)
+    want = aiter.gemm_a8w8_bpreshuffle(q, w.wo, xs, w.wos, dtype=torch.bfloat16)
+    assert torch.equal(r.part, want), int((r.part != want).sum())
 
 
 _STALLED_LAUNCH = """

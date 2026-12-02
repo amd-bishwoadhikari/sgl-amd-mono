@@ -7,8 +7,9 @@ separated gate / up), and the MXFP8 shared expert against torch. Each rank layou
 (``LAYOUTS``): TP4's, and a TP8 rank's 384-wide experts as SGLang stores them, padded to
 512 with zeros or with garbage (a read of the padding shows) and unpadded under
 ``SGLANG_AITER_K3_OPT``; the routed experts are checked against torch on their real
-values, and against AITER at TP4. Adapted from vLLM's
-tests/models/minimax_m3/amd_specialized_decode/test_ops.py (Apache-2.0)."""
+values, and against AITER at TP4. ``test_check_tp`` runs each layout across TP ranks
+(``minimax_m31/check_tp.py`` under torchrun) where the node has the GPUs. Adapted from
+vLLM's tests/models/minimax_m3/amd_specialized_decode/test_ops.py (Apache-2.0)."""
 
 from types import SimpleNamespace
 
@@ -374,6 +375,46 @@ def test_o_proj_is_sglangs_to_rounding(layout_weights, s):
     want = aiter.gemm_a8w8_bpreshuffle(q, w.wo, xs, w.wos, dtype=torch.bfloat16)
     misses = _rounding_misses(r.part, q, xs, w), _rounding_misses(want, q, xs, w)
     assert misses == (0, 0), (misses, int((r.part != want).sum()))
+
+
+@pytest.mark.parametrize(
+    "tp, args",
+    [(4, ()), (8, ("--pad", "zero")), (8, ()), (8, ("--stored", "384"))],
+    ids=list(LAYOUTS),
+)
+def test_check_tp(tp, args):
+    """``minimax_m31/check_tp.py`` on ``tp`` GPUs at each layout of ``LAYOUTS`` (its
+    default padding is garbage): both all-reduces to the bit across the ranks. The PR
+    test (``MONO_CI_QUICK_KERNELS=1``) runs the first and last width."""
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    if torch.cuda.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    if os.environ.get("MONO_CI_QUICK_KERNELS"):
+        args = (*args, "--widths", "1,16")
+    here = os.path.dirname(__file__)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([here, *sys.path])}
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        f"--nproc-per-node={tp}",
+        f"--master-port={29640 + tp}",
+        os.path.join(here, "minimax_m31", "check_tp.py"),
+        *args,
+    ]
+    # its own session, so that a hung run's timeout stops every rank with the launcher
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+    try:
+        rc = proc.wait(timeout=600)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        raise
+    assert rc == 0, f"check_tp at TP{tp} {' '.join(args)}"
 
 
 _STALLED_LAUNCH = """

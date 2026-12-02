@@ -376,36 +376,6 @@ def test_o_proj_is_sglangs_to_rounding(layout_weights, s):
     assert misses == (0, 0), (misses, int((r.part != want).sum()))
 
 
-@pytest.mark.parametrize("s", [1, 8, 16])
-def test_tp8_o_proj_is_cks_to_the_bit(layout_weights, s):
-    """At TP8's K no row of AITER's tables matches the o_proj GEMM, so
-    ``gemm_a8w8_bpreshuffle`` runs CK's default instance, which scales (acc * ws) * xs
-    as the launch does there (``ffn.oproj``): the partial is its bit for bit. Skipped
-    at TP4's K (a tuned FlyDSL tile serves it) and wherever a row of AITER's tables
-    matches the shape, as the GEMM is then not CK's default (SGLang's own tuned rows,
-    which serving adds, are not read here)."""
-    import aiter
-    from aiter.jit.core import AITER_CONFIGS
-    from aiter.ops.gemm_op_a8w8 import get_GEMM_config_with_quant_type
-
-    w = layout_weights
-    k = w.dims.attn_k
-    if k == ffn.ATTN_K:
-        pytest.skip("TP4's o_proj K: AITER's tuned FlyDSL tile serves it")
-    row = get_GEMM_config_with_quant_type(
-        s, H, k, aiter.dtypes.fp8, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
-    )
-    if row is not None:
-        pytest.skip(
-            f"AITER has a tuned row for (M, N, K) = ({s}, {H}, {k}): "
-            f"{row.get('libtype')} {row.get('kernelName')}, not CK's default"
-        )
-    r = _run(w, s)
-    q, xs = aiter.per_token_quant_hip(r.attn, quant_dtype=aiter.dtypes.fp8)
-    want = aiter.gemm_a8w8_bpreshuffle(q, w.wo, xs, w.wos, dtype=torch.bfloat16)
-    assert torch.equal(r.part, want), int((r.part != want).sum())
-
-
 _STALLED_LAUNCH = """
 import torch
 import test_minimax_m31_ffn as t

@@ -403,20 +403,20 @@ def oproj(c, task):
     ``OP_PART`` (bf16 values as f32), as SGLang computes it from the attention
     rows (``fp8_utils.apply_fp8_ptpc_linear``): AITER's per-token FP8 quant (scale
     amax / 448, its v_rcp_f32 inverse, clamped, RNE), then ``gemm_a8w8_bpreshuffle``
-    on the rowwise-FP8 weight, the kernel AITER's tables pick for the shape (in
-    AITER): at TP4's K the tuned FlyDSL tile 16x32x1024
-    (aiter/configs/model_configs/a8w8_bpreshuffle_tuned_gemm_minimax_m3.csv:34,37),
-    which scales (acc * xs) * ws (aiter/ops/flydsl/kernels/preshuffle_gemm.py:821);
-    at TP8's no row matches, so CK's default instance
-    (aiter/ops/gemm_op_a8w8.py:1149,
-    csrc/ck_gemm_a8w8_bpreshuffle/gemm_a8w8_bpreshuffle.cu:52-58), which scales
-    (acc * ws) * xs (gemm_a8w8_bpreshuffle_common.cuh:86 with Ds = {w_scale,
-    x_scale} at :192-193). The launch scales as CK at TP8; at TP4 it keeps
-    acc * (xs * ws). Waves and K steps: ``oproj_split``."""
+    on the rowwise-FP8 weight, which runs the kernel AITER's tables pick for the
+    shape. At TP4's K that is a tuned FlyDSL tile, which scales (acc * xs) * ws
+    (aiter/ops/flydsl/kernels/preshuffle_gemm.py:821 at ROCm/aiter@581579ab51). At
+    TP8's K it is a FlyDSL tile too from ROCm/aiter#6585 (c55be999a0) on, and
+    before it CK's default instance, which scales (acc * ws) * xs
+    (gemm_a8w8_bpreshuffle_common.cuh:86, Ds = {w_scale, x_scale} at :192-193).
+    The launch scales acc * (xs * ws) at both TPs, so an element can round to a
+    different bf16 than in either kernel; ``test_o_proj_is_sglangs_to_rounding``
+    holds the launch and AITER's GEMM to the exact product within rounding. Waves
+    and K steps: ``oproj_split``."""
     s, tid, lane, wave, a = c["S"], c["tid"], c["lane"], c["wave"], c["args"]
     k = c["dims"].attn_k
     vw, steps = oproj_split(s, k)
-    chains = 2  # smallm's accumulator chains: step pair p on chain p % 2
+    chains = 2  # accumulator chains: step pair p on chain p % 2
     row, kc = lane % 16, (lane // 16) * 16
     k0 = wave * steps * 64
     nb = task * OP_TILES
@@ -529,14 +529,10 @@ def oproj(c, task):
             ws = fx.Float32(
                 bo.buffer_load(rsrc(a["wos"]), nb * 16 + n, vec_width=1, dtype=T.f32)
             )
-            if const_expr(k != ATTN_K):
-                # CK's default instance, which serves TP8's K: (acc * ws) * xs
-                xs = amax * fx.Float32(INV_FP8_MAX)
-                val = (v * ws) * xs
-            else:
-                sc = (amax * fx.Float32(INV_FP8_MAX)) * ws
-                val = v * sc
-            fx.ptr_store(bf16_round(val), fpool + (OP_PART + m * 3 * TASK_TRIPLES + n))
+            sc = (amax * fx.Float32(INV_FP8_MAX)) * ws
+            fx.ptr_store(
+                bf16_round(v * sc), fpool + (OP_PART + m * 3 * TASK_TRIPLES + n)
+            )
     gpu.barrier()
 
 

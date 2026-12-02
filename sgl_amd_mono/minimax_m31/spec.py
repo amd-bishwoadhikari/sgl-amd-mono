@@ -201,7 +201,8 @@ def config_disable_reasons(cfg, hf_config) -> list[str]:
 def load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
     """Keep this rank's shard of each sparse layer's MXFP8 shared expert, by its
     checkpoint name (``...layers.{i}.block_sparse_moe.shared_experts.{gate,up,down}_proj
-    .{weight,weight_scale_inv}``): the rows of gate / up, the columns of down."""
+    .{weight,weight_scale,weight_scale_inv}``): the rows of gate / up, the columns of
+    down. The Quark export's ``weight_scale`` is kept as ``weight_scale_inv``."""
     from sglang.srt.runtime_context import get_parallel
 
     m = _CKPT_SHARED.fullmatch(name)

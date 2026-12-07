@@ -1,6 +1,6 @@
-"""The MiniMax-M3.1-Flash FFN monokernel spec on CPU: which checkpoint selects it, the
-shared-expert shard its load hook keeps for a TP rank, the TP sizes and expert layouts
-it accepts (TP4, and TP8 with SGLang's padded or K3_OPT routed experts)."""
+"""The MiniMax-M3.1-Flash FFN monokernel spec on CPU: which checkpoint it serves, the
+shared-expert shard its load hook keeps for a TP rank, and the TP sizes and expert
+layouts it accepts (TP4, and TP8 with SGLang's padded or K3_OPT routed experts)."""
 
 from types import SimpleNamespace
 from unittest import mock
@@ -8,8 +8,7 @@ from unittest import mock
 import pytest
 import torch
 
-from sgl_amd_mono.minimax import spec as family
-from sgl_amd_mono.minimax_m3 import spec as m3
+import sgl_amd_mono
 from sgl_amd_mono.minimax_m31 import spec as m31
 
 # MiniMax-M3.1-Flash's config.json: the quantization config sits at the top level
@@ -44,10 +43,17 @@ M31_QUARK = SimpleNamespace(
 )
 
 
-def test_each_checkpoint_selects_its_own_spec():
-    assert family._model(M31) is m31
-    assert family._model(M31_QUARK) is m31
-    assert family._model(M3) is m3
+def test_only_the_m31_checkpoint_is_served():
+    """MiniMax-M3 shares the architecture the spec is registered under and has no
+    kernels: the spec refuses it by its checkpoint, before any other check."""
+    for architecture in M31.architectures + ["MiniMaxM3SparseForCausalLM"]:
+        path = sgl_amd_mono.SPECS[(architecture, None)]
+        assert path == "sgl_amd_mono.minimax_m31.spec:SPEC"
+    assert m31.is_m31(M31) and m31.is_m31(M31_QUARK) and not m31.is_m31(M3)
+    assert m31.SPEC.config_disable_reasons(None, M3) == [
+        "not a MiniMax-M3.1-Flash checkpoint (neither NVFP4 experts nor its Quark "
+        "MXFP4 export)"
+    ]
 
 
 @pytest.mark.parametrize("tp", [4, 8])
@@ -85,10 +91,10 @@ def test_the_load_hook_keeps_this_ranks_shard(tp):
 
 
 def test_the_quark_export_keeps_its_shared_experts_for_m31():
-    """SGLang hands each checkpoint tensor to the shared spec's load hook. The Quark
-    export names the shared experts' e8m0 scales ``weight_scale`` (the NVFP4 checkpoint:
-    ``weight_scale_inv``), so the hook must pick M3.1 for it and keep both tensors of
-    each projection under the names M3.1's build reads."""
+    """SGLang hands each checkpoint tensor to the spec's load hook. The Quark export
+    names the shared experts' e8m0 scales ``weight_scale`` (the NVFP4 checkpoint:
+    ``weight_scale_inv``), so the hook must keep both tensors of each projection under
+    the names the build reads."""
     rows, cols, rank, tp = 256, 128, 1, 4
     ckpt = "language_model.model.layers.16.block_sparse_moe.shared_experts"
     full = {}
@@ -107,7 +113,7 @@ def test_the_quark_export_keeps_its_shared_experts_for_m31():
     ):
         for (proj, kind), tensor in full.items():
             name = f"{ckpt}.{proj}_proj.{kind}"
-            family.SPEC.load_tensor(
+            m31.SPEC.load_tensor(
                 copies, SimpleNamespace(config=M31_QUARK), name, tensor
             )
     want = {}
@@ -121,32 +127,9 @@ def test_the_quark_export_keeps_its_shared_experts_for_m31():
         assert torch.equal(copies[key], shard), key
 
 
-def test_both_models_serve_the_shared_specs_steps():
-    """SGLang routes M3 and M3.1 by the shared spec's device limits, so a change to
-    either model's widths or grid must change the other's too. TP sizes are each
-    model's own (M3.1 serves TP8, M3 does not): the shared spec declares every model's,
-    and ``_tp_reasons`` holds each checkpoint to its own."""
-    assert (
-        family.SPEC.devices.keys() == m3.SPEC.devices.keys() == m31.SPEC.devices.keys()
-    )
-    for isa, shared in family.SPEC.devices.items():
-        own = {model: model.SPEC.devices[isa] for model in (m3, m31)}
-        for limits in own.values():
-            assert limits.widths == shared.widths
-            assert limits.resident_blocks == shared.resident_blocks
-        assert set(shared.tp_sizes) == set(own[m3].tp_sizes) | set(own[m31].tp_sizes)
+def test_the_spec_serves_tp4_and_tp8():
+    """SGLang holds a step's TP size to these (``spec.devices[isa].tp_sizes``)."""
     assert m31.SPEC.devices["gfx950"].tp_sizes == (4, 8)
-
-
-@pytest.mark.parametrize(
-    "model, tp, served",
-    [(m3, 4, True), (m3, 8, False), (m31, 4, True), (m31, 8, True), (m31, 2, False)],
-)
-def test_each_model_is_held_to_its_own_tp_sizes(model, tp, served):
-    reasons = family._tp_reasons(model.SPEC, SimpleNamespace(tp_size=tp))
-    assert len(reasons) == (0 if served else 1), reasons
-    if not served:
-        assert f"tp_size {tp}" in reasons[0] and model.SPEC.name in reasons[0]
 
 
 # MiniMax-M3.1-Flash's text config, what config_disable_reasons reads
@@ -167,24 +150,12 @@ M31_CFG = SimpleNamespace(
 )
 
 
-@pytest.mark.parametrize("tp, served", [(4, True), (8, True), (2, False), (16, False)])
-def test_the_shared_spec_rechecks_m31s_tp(tp, served):
-    """The TP re-check runs on the shared spec's path (SGLang's own TP check passes any
-    model's TP size)."""
-    cfg = SimpleNamespace(**vars(M31_CFG), tp_size=tp)
-    hf = SimpleNamespace(**{**vars(M31_QUARK), "text_config": M31_TEXT})
-    with mock.patch.object(family, "_requirement_reasons", return_value=[]):
-        reasons = family._config_disable_reasons(cfg, hf)
-    if served:
-        assert reasons == []
-    else:
-        assert len(reasons) == 1 and f"tp_size {tp}" in reasons[0], reasons
-
-
 def test_m31s_config_check_is_the_whole_expert_width():
     cfg = SimpleNamespace(**vars(M31_CFG), tp_size=8)
-    assert m31.config_disable_reasons(cfg, M31_TEXT) == []
-    half = SimpleNamespace(**{**vars(M31_TEXT), "intermediate_size": 1536})
+    full = SimpleNamespace(**{**vars(M31_QUARK), "text_config": M31_TEXT})
+    assert m31.config_disable_reasons(cfg, full) == []
+    half_text = SimpleNamespace(**{**vars(M31_TEXT), "intermediate_size": 1536})
+    half = SimpleNamespace(**{**vars(M31_QUARK), "text_config": half_text})
     assert m31.config_disable_reasons(cfg, half) == ["intermediate_size 1536"]
 
 
@@ -292,44 +263,3 @@ def test_each_tp_and_expert_layout_is_accepted(tp, stored, pad):
 def test_each_unsupported_layout_is_one_reason(tp, stored, pad, changes, reason):
     reasons = _model_reasons(tp, stored, pad, **changes)
     assert len(reasons) == 1 and reason in reasons[0], reasons
-
-
-def test_the_shared_spec_rechecks_every_requirement():
-    """The shared spec re-checks each model's Requirements as SGLang's guard does,
-    except dtypes, which SGLang checks on the shared spec alone; a field SGLang adds
-    would go unchecked for both models."""
-    try:
-        from sglang.kernels.plugin_kernels.amd.spec import Requirements
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import Requirements
-
-    rechecked = {"attention_backends", "server_args", "hf_config", "env"}
-    assert set(Requirements.__struct_fields__) == rechecked | {"dtypes"}
-    assert m3.SPEC.requires.dtypes == m31.SPEC.requires.dtypes
-    assert family.SPEC.requires.dtypes == m3.SPEC.requires.dtypes
-
-
-def test_what_the_shared_spec_takes_from_one_model_agrees():
-    """SGLang reads the fields the shared spec does not hand to the checkpoint's own
-    spec from the shared spec alone, so both models must agree on them."""
-    try:
-        from sglang.kernels.plugin_kernels.amd.spec import MonoSpec
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import MonoSpec
-
-    dispatched = {
-        "features",
-        "requires",
-        "model_disable_reasons",
-        "build",
-        "config_disable_reasons",
-        "load_tensor",
-    }
-    shared = {"devices", "api_version", "tokens_per_request", "unread_metadata"}
-    # only the kind: each model's check mode reads its own bounds
-    assert set(MonoSpec.__struct_fields__) == dispatched | shared | {"name", "numerics"}
-    # devices: test_both_models_serve_the_shared_specs_steps (TP sizes are per model)
-    for field in shared - {"devices"}:
-        assert getattr(m3.SPEC, field) == getattr(m31.SPEC, field), field
-        assert getattr(family.SPEC, field) == getattr(m3.SPEC, field), field
-    assert m3.SPEC.numerics.kind == m31.SPEC.numerics.kind == family.SPEC.numerics.kind

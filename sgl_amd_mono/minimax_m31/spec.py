@@ -161,11 +161,17 @@ def is_m31(hf_config) -> bool:
 
 
 def config_disable_reasons(cfg, hf_config) -> list[str]:
-    """What the shared MiniMax spec's requirements cannot state for M3.1."""
+    """What the spec's requirements cannot state."""
     import importlib.util
 
     from sglang.srt.environ import envs
 
+    if not is_m31(hf_config):
+        # the MiniMax-M3 architecture's other checkpoints (MiniMax-M3) have no kernels
+        return [
+            "not a MiniMax-M3.1-Flash checkpoint (neither NVFP4 experts nor its Quark "
+            "MXFP4 export)"
+        ]
     t = _text(hf_config)
     reasons = []
     for key, want in (
@@ -434,7 +440,7 @@ class _Built:
                 slots,
             )
             if ref is not None:
-                from sgl_amd_mono.minimax.check import log_check
+                from sgl_amd_mono.minimax_m31.check import log_check
 
                 log_check(layer, lid, slots[:rows] > 0, (out, residual), ref, ffn.TOPK)
             # the next layer's input norm applies the residual add

@@ -474,7 +474,8 @@ def build(model, hf_config, ctx):
     return _Built(model, runner, peer, weights, sparse)
 
 
-# check mode, 2 runs of 16 GSM8K prompts (49,476 and 44,004 launches); worst case:
+# check mode on DSpark verify steps (TestMonokernelCheck), 2 runs of 16 GSM8K prompts
+# (49,476 and 44,004 launches); worst case:
 # residual, every row: rel 0.042, cosine 0.99831
 # MLP output, rows routed alike (94%): rel 0.28, cosine 0.66
 NUMERICS = Numerics(

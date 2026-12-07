@@ -162,7 +162,10 @@ def config_disable_reasons(cfg, hf_config) -> list[str]:
 
     if not is_m31(hf_config):
         # the MiniMax-M3 architecture's other checkpoints (MiniMax-M3) have no kernels
-        return ["not a MiniMax-M3.1-Flash checkpoint (no NVFP4 experts)"]
+        return [
+            "not a MiniMax-M3.1-Flash checkpoint (neither NVFP4 experts nor its Quark "
+            "MXFP4 export)"
+        ]
     t = _text(hf_config)
     reasons = []
     for key, want in (

@@ -47,9 +47,10 @@ def test_only_the_m31_checkpoint_is_served():
     for architecture in M31.architectures + ["MiniMaxM3SparseForCausalLM"]:
         path = sgl_amd_mono.SPECS[(architecture, None)]
         assert path == "sgl_amd_mono.minimax_m31.spec:SPEC"
-    assert m31.is_m31(M31) and not m31.is_m31(M3)
+    assert m31.is_m31(M31) and m31.is_m31(M31_QUARK) and not m31.is_m31(M3)
     assert m31.SPEC.config_disable_reasons(None, M3) == [
-        "not a MiniMax-M3.1-Flash checkpoint (no NVFP4 experts)"
+        "not a MiniMax-M3.1-Flash checkpoint (neither NVFP4 experts nor its Quark "
+        "MXFP4 export)"
     ]
 
 

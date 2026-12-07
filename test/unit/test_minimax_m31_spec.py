@@ -1,4 +1,4 @@
-"""The MiniMax-M3.1-Flash FFN monokernel spec on CPU: which checkpoint selects it, and
+"""The MiniMax-M3.1-Flash FFN monokernel spec on CPU: which checkpoint it serves, and
 the shared-expert shard its load hook keeps for a TP rank."""
 
 from types import SimpleNamespace
@@ -6,8 +6,7 @@ from unittest import mock
 
 import torch
 
-from sgl_amd_mono.minimax import spec as family
-from sgl_amd_mono.minimax_m3 import spec as m3
+import sgl_amd_mono
 from sgl_amd_mono.minimax_m31 import spec as m31
 
 # MiniMax-M3.1-Flash's config.json: the quantization config sits at the top level
@@ -42,9 +41,16 @@ M31_QUARK = SimpleNamespace(
 )
 
 
-def test_each_checkpoint_selects_its_own_spec():
-    assert family._model(M31) is m31
-    assert family._model(M3) is m3
+def test_only_the_m31_checkpoint_is_served():
+    """MiniMax-M3 shares the architecture the spec is registered under and has no
+    kernels: the spec refuses it by its checkpoint, before any other check."""
+    for architecture in M31.architectures + ["MiniMaxM3SparseForCausalLM"]:
+        path = sgl_amd_mono.SPECS[(architecture, None)]
+        assert path == "sgl_amd_mono.minimax_m31.spec:SPEC"
+    assert m31.is_m31(M31) and not m31.is_m31(M3)
+    assert m31.SPEC.config_disable_reasons(None, M3) == [
+        "not a MiniMax-M3.1-Flash checkpoint (no NVFP4 experts)"
+    ]
 
 
 def test_the_load_hook_keeps_this_ranks_shard():
@@ -80,10 +86,10 @@ def test_the_load_hook_keeps_this_ranks_shard():
 
 
 def test_the_quark_export_keeps_its_shared_experts_for_m31():
-    """SGLang hands each checkpoint tensor to the shared spec's load hook. The Quark
-    export names the shared experts' e8m0 scales ``weight_scale`` (the NVFP4 checkpoint:
-    ``weight_scale_inv``), so the hook must pick M3.1 for it and keep both tensors of
-    each projection under the names M3.1's build reads."""
+    """SGLang hands each checkpoint tensor to the spec's load hook. The Quark export
+    names the shared experts' e8m0 scales ``weight_scale`` (the NVFP4 checkpoint:
+    ``weight_scale_inv``), so the hook must keep both tensors of each projection under
+    the names the build reads."""
     rows, cols, rank, tp = 256, 128, 1, 4
     ckpt = "language_model.model.layers.16.block_sparse_moe.shared_experts"
     full = {}
@@ -102,7 +108,7 @@ def test_the_quark_export_keeps_its_shared_experts_for_m31():
     ):
         for (proj, kind), tensor in full.items():
             name = f"{ckpt}.{proj}_proj.{kind}"
-            family.SPEC.load_tensor(
+            m31.SPEC.load_tensor(
                 copies, SimpleNamespace(config=M31_QUARK), name, tensor
             )
     want = {}
@@ -114,49 +120,3 @@ def test_the_quark_export_keeps_its_shared_experts_for_m31():
     assert set(copies) == set(want), "the Quark export's shared experts were not kept"
     for key, shard in want.items():
         assert torch.equal(copies[key], shard), key
-
-
-def test_both_models_serve_the_shared_specs_steps():
-    """SGLang routes M3 and M3.1 by the shared spec's device limits, so a change to
-    either model's widths or TP sizes must change the other's too."""
-    assert m3.SPEC.devices == m31.SPEC.devices == family.SPEC.devices
-
-
-def test_the_shared_spec_rechecks_every_requirement():
-    """The shared spec re-checks each model's Requirements as SGLang's guard does,
-    except dtypes, which SGLang checks on the shared spec alone; a field SGLang adds
-    would go unchecked for both models."""
-    try:
-        from sglang.kernels.plugin_kernels.amd.spec import Requirements
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import Requirements
-
-    rechecked = {"attention_backends", "server_args", "hf_config", "env"}
-    assert set(Requirements.__struct_fields__) == rechecked | {"dtypes"}
-    assert m3.SPEC.requires.dtypes == m31.SPEC.requires.dtypes
-    assert family.SPEC.requires.dtypes == m3.SPEC.requires.dtypes
-
-
-def test_what_the_shared_spec_takes_from_one_model_agrees():
-    """SGLang reads the fields the shared spec does not hand to the checkpoint's own
-    spec from the shared spec alone, so both models must agree on them."""
-    try:
-        from sglang.kernels.plugin_kernels.amd.spec import MonoSpec
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import MonoSpec
-
-    dispatched = {
-        "features",
-        "requires",
-        "model_disable_reasons",
-        "build",
-        "config_disable_reasons",
-        "load_tensor",
-    }
-    shared = {"devices", "api_version", "tokens_per_request", "unread_metadata"}
-    # only the kind: each model's check mode reads its own bounds
-    assert set(MonoSpec.__struct_fields__) == dispatched | shared | {"name", "numerics"}
-    for field in shared:
-        assert getattr(m3.SPEC, field) == getattr(m31.SPEC, field), field
-        assert getattr(family.SPEC, field) == getattr(m3.SPEC, field), field
-    assert m3.SPEC.numerics.kind == m31.SPEC.numerics.kind == family.SPEC.numerics.kind

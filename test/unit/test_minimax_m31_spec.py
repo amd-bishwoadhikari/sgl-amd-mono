@@ -4,6 +4,7 @@ the shared-expert shard its load hook keeps for a TP rank."""
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 import torch
 
 import sgl_amd_mono
@@ -52,6 +53,24 @@ def test_only_the_m31_checkpoint_is_served():
         "not a MiniMax-M3.1-Flash checkpoint (neither NVFP4 experts nor its Quark "
         "MXFP4 export)"
     ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"block_size": [1, 16]}, {"dtype": "bfloat16"}, {"scale_type": "float32"}],
+    ids=["block size", "bf16 layer", "fp32 scales"],
+)
+def test_other_quark_layouts_are_refused(change):
+    """A Quark config one field off the export's MXFP8 layer is not M3.1's."""
+    q = M31_QUARK.quantization_config
+    ((layer, quant),) = q["layer_quant_config"].items()
+    weight = {**quant["weight"], **change}
+    other = {**q, "layer_quant_config": {layer: {"weight": weight}}}
+    cfg = SimpleNamespace(**{**vars(M31_QUARK), "quantization_config": other})
+    assert not m31.is_m31(cfg)
+    assert m31.SPEC.config_disable_reasons(None, cfg)[0].startswith(
+        "not a MiniMax-M3.1-Flash checkpoint"
+    )
 
 
 def test_the_load_hook_keeps_this_ranks_shard():
@@ -109,9 +128,7 @@ def test_the_quark_export_keeps_its_shared_experts_for_m31():
     ):
         for (proj, kind), tensor in full.items():
             name = f"{ckpt}.{proj}_proj.{kind}"
-            m31.SPEC.load_tensor(
-                copies, SimpleNamespace(config=M31_QUARK), name, tensor
-            )
+            m31.SPEC.load_tensor(copies, None, name, tensor)
     want = {}
     for (proj, kind), tensor in full.items():
         dim = 1 if proj == "down" else 0
